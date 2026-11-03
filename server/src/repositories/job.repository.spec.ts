@@ -1,6 +1,6 @@
 import { ModuleRef } from '@nestjs/core';
 import { Queue } from 'bullmq';
-import { QueueCleanType, QueueName } from 'src/enum.js';
+import { JobName, QueueCleanType, QueueName } from 'src/enum.js';
 import { ConfigRepository } from 'src/repositories/config.repository.js';
 import { EventRepository } from 'src/repositories/event.repository.js';
 import { JobRepository } from 'src/repositories/job.repository.js';
@@ -28,6 +28,16 @@ const newJobRepository = (queue: Pick<Queue, 'clean'>) => {
   );
 };
 
+// fork: derived-twins: R6's re-queued jobs must reach BullMQ with their delay
+const newQueueingJobRepository = () => {
+  const queue = { add: vitest.fn().mockResolvedValue({}), addBulk: vitest.fn().mockResolvedValue([]) };
+  const moduleRef = { get: vitest.fn().mockReturnValue(queue) };
+  const logger = { setContext: vitest.fn() };
+  const sut = new JobRepository(moduleRef as any, {} as any, {} as any, logger as any);
+  vitest.spyOn(sut as any, 'getQueueName').mockReturnValue(QueueName.ThumbnailGeneration);
+  return { sut, queue };
+};
+
 describe(JobRepository.name, () => {
   describe('clear', () => {
     it('should remove every failed job when there are more than a thousand', async () => {
@@ -37,6 +47,34 @@ describe(JobRepository.name, () => {
       await expect(sut.clear(QueueName.ThumbnailGeneration, QueueCleanType.Failed)).resolves.toBe(2500);
 
       expect(queue.failed).toHaveLength(0);
+    });
+  });
+
+  // fork: derived-twins
+  describe('queueAll', () => {
+    it('adds a job re-queued to wait for a twin with its delay', async () => {
+      const { sut, queue } = newQueueingJobRepository();
+      const data = { id: 'asset-1', source: 'upload' as const, twinWaits: 1, delay: 30_000 };
+
+      await sut.queue({ name: JobName.AssetGenerateThumbnails, data });
+
+      expect(queue.add).toHaveBeenCalledWith(JobName.AssetGenerateThumbnails, data, { delay: 30_000 });
+      expect(queue.addBulk).not.toHaveBeenCalled();
+    });
+
+    it('adds jobs without a delay in bulk, as upstream does', async () => {
+      const { sut, queue } = newQueueingJobRepository();
+
+      await sut.queueAll([
+        { name: JobName.AssetGenerateThumbnails, data: { id: 'asset-1' } },
+        { name: JobName.AssetGenerateThumbnails, data: { id: 'asset-2' } },
+      ]);
+
+      expect(queue.add).not.toHaveBeenCalled();
+      expect(queue.addBulk).toHaveBeenCalledWith([
+        expect.objectContaining({ name: JobName.AssetGenerateThumbnails, data: { id: 'asset-1' } }),
+        expect.objectContaining({ name: JobName.AssetGenerateThumbnails, data: { id: 'asset-2' } }),
+      ]);
     });
   });
 });
